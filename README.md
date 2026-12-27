@@ -6,7 +6,7 @@ AtlasGraph is a stateful multi-agent travel orchestrator built with LangGraph an
 
 ## Live Demo
 
-- **URL:** https://atlasgraph.onrender.com *(placeholder — update after deploying on Render)*
+- **URL:** https://atlasgraph-cs5d.onrender.com/
 - **Note:** Hosted on Render's free tier; the instance may take **~50 seconds** to wake up on a cold start.
 
 ## Benchmark Results
