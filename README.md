@@ -11,6 +11,8 @@ AtlasGraph is a stateful multi-agent travel orchestrator built with LangGraph an
 
 ## Benchmark Results
 
+*Baseline metrics measured prior to merging the guardrail and supervisor calls.*
+
 Evaluated using [`eval_metrics.py`](eval_metrics.py) on Groq's free tier:
 
 | Benchmark | Metric | Result | Model |
