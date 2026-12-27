@@ -222,7 +222,14 @@ User request:
         allowed = parsed["allowed"]
         guardrail_reason = str(parsed.get("reason", "")).strip()
     except Exception as exc:
-        print(f"Supervisor/guardrail validation blocked request on error: {exc}")
+        print(f"Supervisor/guardrail error: {exc}")
+        err_text = f"{type(exc).__name__}: {exc}".lower()
+        # Let upstream rate-limit / service errors bubble up to FastAPI's sanitized handler.
+        if any(
+            tok in err_text
+            for tok in ("429", "413", "401", "403", "404", "rate_limit", "rate limit", "timeout", "timed out")
+        ):
+            raise
         reason = (
             "AtlasGraph could not safely validate this request. "
             "Please rephrase your travel-planning question."
@@ -350,7 +357,11 @@ def flight_agent(state: TravelState):
         )
         flight_data = response.content
     except Exception as exc:
-        flight_data = f"Flight information unavailable: {exc}"
+        print(f"FLIGHT AGENT ERROR: {type(exc).__name__}: {exc}", flush=True)
+        flight_data = (
+            "Live flight information is temporarily unavailable. "
+            "Provide general route and airline guidance labeled as non-live advice."
+        )
 
     return {
         "flight_results": flight_data,

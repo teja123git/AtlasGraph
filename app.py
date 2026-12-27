@@ -56,6 +56,50 @@ async def home(request: Request):
     )
 
 
+def _public_error_message(exc: Exception) -> tuple[int, str]:
+    """Map internal exceptions to safe, non-revealing messages for the frontend."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+
+    if any(tok in text for tok in ("429", "rate_limit", "rate limit", "too many requests", "quota")):
+        return (
+            429,
+            "The AI service is temporarily busy or has reached its usage limit. "
+            "Please wait a bit and try again.",
+        )
+
+    if any(tok in text for tok in ("413", "request too large")):
+        return (
+            413,
+            "This request was too large for the AI service to process. "
+            "Please try a shorter or more focused prompt.",
+        )
+
+    if any(tok in text for tok in ("psycopg", "connection is closed", "operationalerror", "connectionpool", "pool")):
+        return (
+            503,
+            "The planning service is temporarily reconnecting to storage. "
+            "Please try again in a moment.",
+        )
+
+    if any(tok in text for tok in ("timeout", "timed out")):
+        return (
+            504,
+            "The request timed out. Please try a shorter prompt or retry shortly.",
+        )
+
+    if any(tok in text for tok in ("401", "403", "404", "invalid api key", "model_not_found")):
+        return (
+            502,
+            "The AI service is temporarily unavailable. Please try again later.",
+        )
+
+    return (
+        500,
+        "Something went wrong while processing your travel request. "
+        "Please try again.",
+    )
+
+
 @app.post("/api/travel")
 async def travel_planner(request_data: TravelRequest):
     try:
@@ -85,12 +129,13 @@ async def travel_planner(request_data: TravelRequest):
     except Exception as exc:
         print("ERROR:", exc)
         traceback.print_exc()
+        status_code, public_message = _public_error_message(exc)
 
         return JSONResponse(
-            status_code=500,
+            status_code=status_code,
             content={
                 "success": False,
-                "error": str(exc),
+                "error": public_message,
             },
         )
 
@@ -123,12 +168,13 @@ async def approve_travel_plan(request_data: ApprovalRequest):
     except Exception as exc:
         print("APPROVAL ERROR:", exc)
         traceback.print_exc()
+        status_code, public_message = _public_error_message(exc)
 
         return JSONResponse(
-            status_code=500,
+            status_code=status_code,
             content={
                 "success": False,
-                "error": str(exc),
+                "error": public_message,
             },
         )
 
