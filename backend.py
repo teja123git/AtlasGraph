@@ -7,6 +7,7 @@ os.environ.setdefault("LANGSMITH_PROJECT", "AtlasGraph")
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
+from datetime import datetime
 from typing import Any, TypedDict, Annotated
 import operator
 import uuid
@@ -64,6 +65,7 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 llm = ChatGroq(
     model=GROQ_MODEL,
     api_key=GROQ_API_KEY,
+    max_tokens=2560,
 )
 
 # =========================
@@ -137,6 +139,10 @@ def _json_from_llm(text: str) -> dict[str, Any]:
     return json.loads(text[start : end + 1])
 
 
+def _today_str() -> str:
+    return datetime.now().strftime("%B %d, %Y")
+
+
 def _empty_constraints() -> dict[str, Any]:
     return {
         "destination": "",
@@ -149,53 +155,76 @@ def _empty_constraints() -> dict[str, Any]:
 
 
 # =========================
-# Supervisor Agent + Input Guardrail
+# Supervisor Agent + Input Guardrail (Single Combined LLM Call)
 # =========================
 def supervisor_agent(state: TravelState):
     query = state["user_query"]
     llm_calls = state.get("llm_calls", 0)
+    today = _today_str()
 
-    guardrail_prompt = f"""
-Determine whether the following request belongs to travel planning or travel
-information. Valid requests can include destinations, flights, hotels, weather,
+    system_prompt = (
+        f"Today's date is {today}. You are both the input guardrail and "
+        "multi-agent supervisor for AtlasGraph, a travel-planning application. "
+        "Return strict JSON only with no markdown fences or extra text."
+    )
+
+    combined_prompt = f"""
+Step 1 (Guardrail): Determine whether the user request belongs to travel planning
+or travel information. Valid requests include destinations, flights, hotels, weather,
 budgets, visas, transportation, sightseeing, food, packing, or itineraries.
+Block clearly unrelated requests (coding, math, homework, essays, recipes, general QA)
+and requests asking for harmful or illegal instructions. Do not block a valid travel
+request merely because some details are missing.
 
-Block clearly unrelated requests and requests asking for harmful or illegal
-instructions. Do not block a valid travel request merely because some details
-are missing.
+Step 2 (Routing & Constraints - only if allowed is true):
+Choose only the specialist agents needed for the request:
+- flight_agent: flights, airports, airlines, routes, airfare, or booking advice
+- hotel_agent: hotels, accommodation, neighborhoods, or places to stay
+- weather_agent: weather, climate, season, forecast, or packing advice
+- budget_agent: cost, affordability, price limits, or budget feasibility
+- itinerary_agent: creates the integrated travel plan and must always be included
 
-Return strict JSON only:
+If allowed is false, set selected_agents to [] and leave trip_constraints empty.
+
+Return strict JSON only using this exact schema:
 {{
   "allowed": true,
-  "reason": ""
+  "reason": "",
+  "selected_agents": ["flight_agent", "hotel_agent", "weather_agent", "budget_agent", "itinerary_agent"],
+  "trip_constraints": {{
+    "destination": "",
+    "origin": "",
+    "duration": "",
+    "budget": "",
+    "travel_style": "",
+    "special_preferences": []
+  }},
+  "supervisor_reasoning": ""
 }}
 
 User request:
 {query}
 """
 
-    # Fail open on parser/model errors so a temporary JSON-format issue does not
-    # break the original travel-planning behavior.
-    try:
-        guardrail_raw = _llm_text(
-            "You are the input guardrail for a travel-planning application. "
-            "Return strict JSON only.",
-            guardrail_prompt,
-        )
-        guardrail_result = _json_from_llm(guardrail_raw)
-        allowed = bool(guardrail_result.get("allowed", True))
-        guardrail_reason = str(guardrail_result.get("reason", "")).strip()
-        llm_calls += 1
-    except Exception as exc:
-        print(f"Guardrail fallback used: {exc}")
-        allowed = True
-        guardrail_reason = "Guardrail validation fallback allowed the request."
+    default_block_reason = (
+        "AtlasGraph can only help with travel-planning requests. "
+        "Please ask about a destination, flight, hotel, weather, budget, "
+        "or itinerary."
+    )
 
-    if not allowed:
-        reason = guardrail_reason or (
-            "AtlasGraph can only help with travel-planning requests. "
-            "Please ask about a destination, flight, hotel, weather, budget, "
-            "or itinerary."
+    try:
+        raw = _llm_text(system_prompt, combined_prompt)
+        llm_calls += 1
+        parsed = _json_from_llm(raw)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("allowed"), bool):
+            raise ValueError("Guardrail 'allowed' boolean is missing or ambiguous.")
+        allowed = parsed["allowed"]
+        guardrail_reason = str(parsed.get("reason", "")).strip()
+    except Exception as exc:
+        print(f"Supervisor/guardrail validation blocked request on error: {exc}")
+        reason = (
+            "AtlasGraph could not safely validate this request. "
+            "Please rephrase your travel-planning question."
         )
         return {
             "guardrail_allowed": False,
@@ -208,67 +237,40 @@ User request:
             "llm_calls": llm_calls,
         }
 
-    supervisor_prompt = f"""
-You are the supervisor of a multi-agent travel-planning system.
-Choose only the specialist agents needed for the request.
+    # Short-circuit immediately before reading selected_agents when blocked.
+    if not allowed:
+        reason = guardrail_reason or default_block_reason
+        return {
+            "guardrail_allowed": False,
+            "guardrail_reason": reason,
+            "selected_agents": [],
+            "trip_constraints": _empty_constraints(),
+            "supervisor_reasoning": reason,
+            "final_response": reason,
+            "messages": [AIMessage(content=f"Guardrail blocked request: {reason}")],
+            "llm_calls": llm_calls,
+        }
 
-Available agents:
-- flight_agent: flights, airports, airlines, routes, airfare, or booking advice
-- hotel_agent: hotels, accommodation, neighborhoods, or places to stay
-- weather_agent: weather, climate, season, forecast, or packing advice
-- budget_agent: cost, affordability, price limits, or budget feasibility
-- itinerary_agent: creates the integrated travel plan and must always be included
+    requested_agents = parsed.get("selected_agents", [])
+    if not isinstance(requested_agents, list):
+        requested_agents = []
+    selected_agents = [
+        name for name in AGENT_ORDER
+        if name in requested_agents and name in KNOWN_AGENTS
+    ]
 
-Return strict JSON only using this schema:
-{{
-  "selected_agents": ["flight_agent", "hotel_agent", "weather_agent", "budget_agent", "itinerary_agent"],
-  "trip_constraints": {{
-    "destination": "",
-    "origin": "",
-    "duration": "",
-    "budget": "",
-    "travel_style": "",
-    "special_preferences": []
-  }},
-  "reasoning": ""
-}}
+    # The itinerary agent integrates whichever specialist results were selected.
+    if "itinerary_agent" not in selected_agents:
+        selected_agents.append("itinerary_agent")
 
-User request:
-{query}
-"""
+    constraints = _empty_constraints()
+    parsed_constraints = parsed.get("trip_constraints", {})
+    if isinstance(parsed_constraints, dict):
+        constraints.update(parsed_constraints)
 
-    try:
-        supervisor_raw = _llm_text(
-            "You route work to travel specialist agents. Return strict JSON only.",
-            supervisor_prompt,
-        )
-        parsed = _json_from_llm(supervisor_raw)
-        requested_agents = parsed.get("selected_agents", [])
-        selected_agents = [
-            name for name in AGENT_ORDER
-            if name in requested_agents and name in KNOWN_AGENTS
-        ]
-
-        # The itinerary agent integrates whichever specialist results were selected.
-        if "itinerary_agent" not in selected_agents:
-            selected_agents.append("itinerary_agent")
-
-        constraints = _empty_constraints()
-        parsed_constraints = parsed.get("trip_constraints", {})
-        if isinstance(parsed_constraints, dict):
-            constraints.update(parsed_constraints)
-
-        reasoning = str(parsed.get("reasoning", "")).strip()
-        llm_calls += 1
-    except Exception as exc:
-        print(f"Supervisor fallback used: {exc}")
-        # Original workflow behavior is preserved as the fallback.
-        selected_agents = AGENT_ORDER.copy()
-        constraints = _empty_constraints()
-        reasoning = (
-            "Supervisor parsing failed, so the original full travel workflow "
-            "was selected as a safe fallback."
-        )
+    reasoning = str(
+        parsed.get("supervisor_reasoning") or parsed.get("reasoning") or ""
+    ).strip()
 
     return {
         "guardrail_allowed": True,
@@ -487,7 +489,13 @@ If exact live prices are unavailable, clearly label estimates as approximate.
 
     response = llm.invoke(
         [
-            SystemMessage(content="You are a practical travel budget analyst."),
+            SystemMessage(
+                content=(
+                    f"Today's date is {_today_str()}. You are a practical travel budget analyst. "
+                    "Ground cost analysis in the provided MCP tool outputs; clearly label any "
+                    "unavailable live prices as approximate estimates."
+                )
+            ),
             HumanMessage(content=prompt),
         ]
     )
@@ -524,13 +532,23 @@ Weather Results:
 Budget Results:
 {_truncate(state.get('budget_results', ''), 2000)}
 
-Make the itinerary practical, budget-aware, and easy to follow.
-Create a clear draft that is ready for human review.
+Make the itinerary practical, concise, and ready for human review (and usable directly if approved as-is).
+Formatting & Grounding Rules:
+- Keep each day concise with 3-4 compact rows or bullets per day so the plan never gets truncated.
+- Never put line breaks or bullet lists inside Markdown table cells; separate items with semicolons (;).
+- Ground flight, hotel, and weather sections in the provided MCP tool outputs above.
+- When live prices or data are unavailable, clearly label figures as approximate estimates.
+- Only include sections relevant to the requested specialists (omit empty/unrequested ones).
 """
 
     response = llm.invoke(
         [
-            SystemMessage(content="You are an expert travel planner."),
+            SystemMessage(
+                content=(
+                    f"Today's date is {_today_str()}. You are an expert travel planner. "
+                    "Produce clean, compact Markdown with intact tables (no line breaks or bullets inside table cells)."
+                )
+            ),
             HumanMessage(content=prompt),
         ]
     )
@@ -581,18 +599,24 @@ def human_approval_agent(state: TravelState):
 # Final Response Agent - original format kept, HITL feedback added
 # =========================
 def final_agent(state: TravelState):
-    if state.get("approved", False):
-        review_instruction = (
-            "The user approved the draft. Preserve its decisions while polishing it."
-        )
-    else:
-        review_instruction = f"""
+    approved = bool(state.get("approved", False))
+    feedback = (state.get("human_feedback") or "").strip()
+
+    # Skip redundant LLM call when user directly approves the draft with no revision feedback.
+    if approved and not feedback:
+        itinerary = state.get("itinerary", "")
+        return {
+            "final_response": itinerary,
+            "messages": [AIMessage(content=itinerary)],
+        }
+
+    review_instruction = f"""
 The user requested a revision. Apply this feedback carefully:
-{state.get('human_feedback', '') or 'Improve the draft before finalizing it.'}
+{feedback or 'Improve the draft before finalizing it.'}
 """
 
     final_prompt = f"""
-Generate the final travel response for the user.
+Generate the final revised travel response for the user.
 
 Human Review:
 {review_instruction}
@@ -618,27 +642,24 @@ Budget Analysis:
 Draft Itinerary:
 {_truncate(state.get('itinerary', ''), 3500)}
 
-Format the final answer beautifully using these sections:
-1. Trip Summary
-2. Flight Information
-3. Hotel Suggestions
-4. Weather Information
-5. Day-by-Day Itinerary
-6. Estimated Budget
-7. Final Recommendations
+Format the final answer cleanly using relevant sections (Trip Summary, Flight Information, Hotel Suggestions, Weather Information, Day-by-Day Itinerary, Estimated Budget, Final Recommendations).
 
 Important:
-- Be clear and practical.
-- Mention that live flight APIs may not provide ticket prices when pricing is unavailable.
-- Include weather-based travel advice.
-- Keep the response useful for real travel planning.
-- Incorporate the human feedback when revision was requested.
+- Keep each day concise (3-4 compact rows or bullets per day) so the output never gets truncated.
+- Never put line breaks or bullet lists inside Markdown table cells; separate items with semicolons (;).
+- Ground flight, hotel, and weather sections in the fetched MCP tool outputs above.
+- Clearly label unavailable live ticket/hotel prices as approximate estimates.
+- Include weather-based travel advice when weather data was requested.
+- Incorporate the human revision feedback carefully.
 """
 
     response = llm.invoke(
         [
             SystemMessage(
-                content="You are a professional AI travel booking assistant."
+                content=(
+                    f"Today's date is {_today_str()}. You are a professional AI travel booking assistant. "
+                    "Produce clean, compact Markdown with intact tables (no line breaks or bullets inside table cells)."
+                )
             ),
             HumanMessage(content=final_prompt),
         ]
