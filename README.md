@@ -11,17 +11,31 @@ AtlasGraph is a stateful multi-agent travel orchestrator built with LangGraph an
 
 ## Benchmark Results
 
-*Baseline metrics measured prior to merging the guardrail and supervisor calls.*
+All benchmarks run on Groq's free tier (`$0` billed; paid-tier cost equivalents use published Groq token rates).
 
-Evaluated using [`eval_metrics.py`](eval_metrics.py) on Groq's free tier:
+### Controlled A/B Benchmarks (Current Architecture)
+
+| Experiment | Metric | Baseline | Optimized | Reduction | Model |
+| --- | --- | ---: | ---: | ---: | --- |
+| **Adaptive Routing vs. All-Agent** *(same `10` mixed prompts: 4 weather, 3 hotel, 3 full-trip)* | Avg LLM Calls | `4.00` | `2.60` | **-35.0%** | `openai/gpt-oss-120b` |
+| **Adaptive Routing vs. All-Agent** *(same `10` mixed prompts)* | Avg Total Tokens | `11,993` | `5,858` | **-51.2%** | `openai/gpt-oss-120b` |
+| **Adaptive Routing vs. All-Agent** *(same `10` mixed prompts)* | Est. Cost / 1K req | `$6.18` | `$3.08` | **-50.2%** | `openai/gpt-oss-120b` |
+| **Adaptive Routing vs. All-Agent** *(same `10` mixed prompts)* | Mean / `p50` Latency | `73.59s` / `72.98s` | `35.70s` / `22.94s` | **-51.5%** / **-68.6%** | `openai/gpt-oss-120b` |
+| **Parallel vs. Sequential Specialists** *(same `5` full-trip prompts, after flight fix)* | Mean / `p95` Latency | `61.72s` / `73.12s` | `52.52s` / `62.85s` | **-14.9%** / **-14.0%** | `openai/gpt-oss-20b` |
+| **Total Full-Trip Optimization** *(before flight fix + sequential → after fix + parallel)* | Mean Latency | `89.45s` *(n=3)* | `52.52s` *(n=5)* | **-41.3%** | `openai/gpt-oss-20b` |
+| **Flight Data Reliability** *(local `airportsdata` + live `/v1/flights`)* | Fallback Rate | `100.0%` | `0.0%` | **-100%** | — |
+| **Routing Accuracy** *(mixed `10`-prompt set)* | Exact Match | — | **`10/10` (`100.0%`)** | — | `openai/gpt-oss-120b` |
+| **Direct HITL Approval** *(no revision feedback)* | Extra LLM Calls | `1` | **`0`** | **-100%** | — |
+
+### Guardrail Accuracy Baseline (`eval_metrics.py`)
+
+*Baseline measured prior to merging the guardrail and supervisor calls.*
 
 | Benchmark | Metric | Result | Model |
 | --- | --- | --- | --- |
 | **Guardrail Accuracy** (`10` valid + `10` off-topic/unsafe) | Precision / Recall / Block Rate / Accuracy | **100.0%** (`TP=10, FP=0, TN=10, FN=0`; `0.0%` false blocks) | `openai/gpt-oss-120b` |
-| **Supervisor Efficiency** (`5` single-intent vs. `5` full-trip) | Avg `llm_calls` | **`3.40` vs. `6.00`** (**43.3% reduction**) | `openai/gpt-oss-20b` |
-| **Supervisor Efficiency** (`5` single-intent vs. `5` full-trip) | Avg End-to-End Latency | **`14.72s` vs. `61.03s`** (**75.9% reduction**) | `openai/gpt-oss-20b` |
 
-*(Context truncation is enabled in `backend.py` so specialist outputs fit cleanly within Groq's free `8,000 TPM` limit.)*
+*(Context truncation is enabled in `backend.py` so specialist outputs fit cleanly within Groq's free `8,000 TPM` limit. Live per-request LLM calls, tokens, latency, and estimated cost are displayed directly in the UI.)*
 
 Key ideas:
 - Multi-agent coordination using LangGraph and MCP
