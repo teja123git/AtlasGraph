@@ -79,6 +79,31 @@ function showWorkflow(data) {
     guardrailBadge.classList.remove("blocked");
   }
 
+  const telemetry = document.getElementById("telemetryBar");
+  if (telemetry) {
+    const items = [];
+    if (typeof data.llm_calls === "number") {
+      items.push(`${data.llm_calls} LLM call${data.llm_calls === 1 ? "" : "s"}`);
+    }
+    if (typeof data.total_tokens === "number" && data.total_tokens > 0) {
+      items.push(`${data.total_tokens.toLocaleString()} tokens`);
+    }
+    if (typeof data.latency_s === "number" && data.latency_s > 0) {
+      items.push(`${data.latency_s.toFixed(1)}s`);
+    }
+    if (typeof data.estimated_cost_usd === "number" && data.estimated_cost_usd > 0) {
+      items.push(`~$${data.estimated_cost_usd.toFixed(4)} eq.`);
+    }
+    if (items.length > 0) {
+      telemetry.innerHTML = items
+        .map((label) => `<span class="telemetry-pill">${label}</span>`)
+        .join("");
+      telemetry.classList.remove("hidden");
+    } else {
+      telemetry.classList.add("hidden");
+    }
+  }
+
   section.classList.remove("hidden");
 }
 

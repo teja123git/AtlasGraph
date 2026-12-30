@@ -4,7 +4,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import airportsdata
 import certifi
+import requests
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -300,6 +302,11 @@ async def forecast_mcp_search(city: str):
 # =========================================================
 
 def extract_destination(query: str) -> str:
+    destination, _, _ = extract_destination_with_usage(query)
+    return destination
+
+
+def extract_destination_with_usage(query: str) -> tuple[str, int, int]:
     prompt = f"""
 Extract only the destination city or country from the travel request.
 
@@ -311,14 +318,184 @@ Do not add any explanation.
 """
 
     response = llm.invoke(prompt)
-
-    destination = str(
-        response.content
-    ).strip()
-
+    destination = str(response.content).strip()
     if not destination:
-        raise ValueError(
-            "The destination could not be extracted."
-        )
+        raise ValueError("The destination could not be extracted.")
 
-    return destination
+    usage = getattr(response, "usage_metadata", None) or {}
+    in_tok = usage.get("input_tokens")
+    out_tok = usage.get("output_tokens")
+    if in_tok is None or out_tok is None:
+        tu = (getattr(response, "response_metadata", None) or {}).get("token_usage") or {}
+        in_tok = tu.get("prompt_tokens", 0)
+        out_tok = tu.get("completion_tokens", 0)
+
+    return destination, int(in_tok or 0), int(out_tok or 0)
+
+
+# =========================================================
+# Local IATA Airport Lookup + Live AviationStack /v1/flights
+# =========================================================
+
+_AIRPORTS_IATA: dict[str, dict[str, Any]] | None = None
+
+_CITY_IATA_HINTS = {
+    "delhi": "DEL",
+    "new delhi": "DEL",
+    "mumbai": "BOM",
+    "bangalore": "BLR",
+    "bengaluru": "BLR",
+    "chennai": "MAA",
+    "hyderabad": "HYD",
+    "kolkata": "CCU",
+    "tokyo": "HND",
+    "japan": "HND",
+    "osaka": "KIX",
+    "kyoto": "KIX",
+    "dubai": "DXB",
+    "abu dhabi": "AUH",
+    "bangkok": "BKK",
+    "thailand": "BKK",
+    "phuket": "HKT",
+    "singapore": "SIN",
+    "bali": "DPS",
+    "denpasar": "DPS",
+    "indonesia": "DPS",
+    "london": "LHR",
+    "paris": "CDG",
+    "france": "CDG",
+    "rome": "FCO",
+    "italy": "FCO",
+    "amsterdam": "AMS",
+    "lisbon": "LIS",
+    "zurich": "ZRH",
+    "seoul": "ICN",
+    "new york": "JFK",
+    "nyc": "JFK",
+    "toronto": "YYZ",
+    "sydney": "SYD",
+    "dhaka": "DAC",
+}
+
+
+def _get_airports() -> dict[str, dict[str, Any]]:
+    global _AIRPORTS_IATA
+    if _AIRPORTS_IATA is None:
+        _AIRPORTS_IATA = airportsdata.load("IATA")
+    return _AIRPORTS_IATA
+
+
+def find_airport_iata(place: str) -> dict[str, Any] | None:
+    """Resolve a city, country, or IATA code to airport metadata in <5ms locally."""
+    text = (place or "").strip()
+    if not text:
+        return None
+
+    airports = _get_airports()
+    upper = text.upper()
+    if len(upper) == 3 and upper in airports:
+        return airports[upper]
+
+    lower = text.lower()
+    for key, code in _CITY_IATA_HINTS.items():
+        if key in lower and code in airports:
+            return airports[code]
+
+    # Exact city match first, then substring match preferring major "International" airports.
+    exact = [
+        info for info in airports.values()
+        if str(info.get("city", "")).lower() == lower
+    ]
+    candidates = exact or [
+        info for info in airports.values()
+        if lower in str(info.get("city", "")).lower()
+        or lower in str(info.get("name", "")).lower()
+    ]
+    if not candidates:
+        return None
+
+    candidates.sort(
+        key=lambda a: (0 if "international" in str(a.get("name", "")).lower() else 1, len(str(a.get("name", ""))))
+    )
+    return candidates[0]
+
+
+def fetch_flights_live(
+    origin: str,
+    destination: str,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Combine local IATA lookup with AviationStack free-tier /v1/flights."""
+    origin_info = find_airport_iata(origin) or find_airport_iata(os.getenv("DEFAULT_ORIGIN_IATA", "DEL"))
+    dest_info = find_airport_iata(destination)
+
+    result: dict[str, Any] = {
+        "origin_airport": {
+            "iata": origin_info["iata"],
+            "name": origin_info["name"],
+            "city": origin_info["city"],
+            "country": origin_info["country"],
+        } if origin_info else None,
+        "destination_airport": {
+            "iata": dest_info["iata"],
+            "name": dest_info["name"],
+            "city": dest_info["city"],
+            "country": dest_info["country"],
+        } if dest_info else None,
+        "live_flights": [],
+        "live_api_status": "skipped",
+    }
+
+    if not AVIATION_STACK_API_KEY:
+        result["live_api_status"] = "missing_api_key"
+        return result
+
+    params: dict[str, Any] = {
+        "access_key": AVIATION_STACK_API_KEY,
+        "limit": limit,
+    }
+    if origin_info and dest_info:
+        params["dep_iata"] = origin_info["iata"]
+        params["arr_iata"] = dest_info["iata"]
+
+    try:
+        resp = requests.get(
+            "https://api.aviationstack.com/v1/flights",
+            params=params,
+            timeout=12,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_flights = payload.get("data") or []
+        if not raw_flights and origin_info and dest_info:
+            # Retry with destination arrivals only if exact pair has no current active row.
+            params.pop("dep_iata", None)
+            resp2 = requests.get(
+                "https://api.aviationstack.com/v1/flights",
+                params=params,
+                timeout=12,
+            )
+            if resp2.ok:
+                raw_flights = resp2.json().get("data") or []
+
+        for item in raw_flights[:limit]:
+            dep = item.get("departure") or {}
+            arr = item.get("arrival") or {}
+            airline = item.get("airline") or {}
+            flight = item.get("flight") or {}
+            result["live_flights"].append(
+                {
+                    "airline": airline.get("name"),
+                    "flight_iata": flight.get("iata"),
+                    "status": item.get("flight_status"),
+                    "dep_iata": dep.get("iata"),
+                    "dep_scheduled": dep.get("scheduled"),
+                    "arr_iata": arr.get("iata"),
+                    "arr_scheduled": arr.get("scheduled"),
+                }
+            )
+        result["live_api_status"] = "ok"
+    except Exception as exc:
+        result["live_api_status"] = f"error: {type(exc).__name__}"
+
+    return result

@@ -9,10 +9,12 @@ os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
 from datetime import datetime
 from typing import Any, TypedDict, Annotated
-import operator
-import uuid
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
+import operator
+import time
+import uuid
 import psycopg
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -32,6 +34,8 @@ from mcp_client import (
     tavily_mcp_search,
     aviation_mcp_call,
     extract_destination,
+    extract_destination_with_usage,
+    fetch_flights_live,
     forecast_mcp_search,
     weather_mcp_search,
 )
@@ -97,6 +101,12 @@ class TravelState(TypedDict, total=False):
     final_response: str
 
     llm_calls: int
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    estimated_cost_usd: float
+    latency_s: float
+    force_all_agents: bool
 
 
 # =========================
@@ -119,13 +129,52 @@ AGENT_ORDER = [
 ]
 
 
-def _llm_text(system_prompt: str, user_prompt: str) -> str:
+_MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
+    "openai/gpt-oss-120b": (0.33, 0.71),
+    "openai/gpt-oss-20b": (0.17, 0.36),
+}
+
+
+def _extract_usage(response: Any) -> tuple[int, int]:
+    usage = getattr(response, "usage_metadata", None) or {}
+    in_tok = usage.get("input_tokens")
+    out_tok = usage.get("output_tokens")
+    if in_tok is None or out_tok is None:
+        tu = (getattr(response, "response_metadata", None) or {}).get("token_usage") or {}
+        in_tok = tu.get("prompt_tokens", 0)
+        out_tok = tu.get("completion_tokens", 0)
+    return int(in_tok or 0), int(out_tok or 0)
+
+
+def _cost_usd(in_tok: int, out_tok: int) -> float:
+    in_rate, out_rate = _MODEL_PRICING_PER_M.get(GROQ_MODEL, (0.0, 0.0))
+    return (in_tok / 1_000_000.0) * in_rate + (out_tok / 1_000_000.0) * out_rate
+
+
+def _add_usage(state: TravelState, in_delta: int, out_delta: int) -> dict[str, Any]:
+    in_total = int(state.get("input_tokens", 0)) + int(in_delta)
+    out_total = int(state.get("output_tokens", 0)) + int(out_delta)
+    return {
+        "input_tokens": in_total,
+        "output_tokens": out_total,
+        "total_tokens": in_total + out_total,
+        "estimated_cost_usd": round(_cost_usd(in_total, out_total), 6),
+    }
+
+
+def _llm_invoke(system_prompt: str, user_prompt: str) -> tuple[Any, int, int]:
     response = llm.invoke(
         [
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_prompt),
         ]
     )
+    in_tok, out_tok = _extract_usage(response)
+    return response, in_tok, out_tok
+
+
+def _llm_text(system_prompt: str, user_prompt: str) -> str:
+    response, _, _ = _llm_invoke(system_prompt, user_prompt)
     return str(response.content)
 
 
@@ -213,8 +262,11 @@ User request:
         "or itinerary."
     )
 
+    in_tok = 0
+    out_tok = 0
     try:
-        raw = _llm_text(system_prompt, combined_prompt)
+        resp, in_tok, out_tok = _llm_invoke(system_prompt, combined_prompt)
+        raw = str(resp.content)
         llm_calls += 1
         parsed = _json_from_llm(raw)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("allowed"), bool):
@@ -243,6 +295,7 @@ User request:
             "final_response": reason,
             "messages": [AIMessage(content=f"Guardrail blocked request: {reason}")],
             "llm_calls": llm_calls,
+            **_add_usage(state, in_tok, out_tok),
         }
 
     # Short-circuit immediately before reading selected_agents when blocked.
@@ -257,19 +310,23 @@ User request:
             "final_response": reason,
             "messages": [AIMessage(content=f"Guardrail blocked request: {reason}")],
             "llm_calls": llm_calls,
+            **_add_usage(state, in_tok, out_tok),
         }
 
-    requested_agents = parsed.get("selected_agents", [])
-    if not isinstance(requested_agents, list):
-        requested_agents = []
-    selected_agents = [
-        name for name in AGENT_ORDER
-        if name in requested_agents and name in KNOWN_AGENTS
-    ]
+    if state.get("force_all_agents", False):
+        selected_agents = AGENT_ORDER.copy()
+    else:
+        requested_agents = parsed.get("selected_agents", [])
+        if not isinstance(requested_agents, list):
+            requested_agents = []
+        selected_agents = [
+            name for name in AGENT_ORDER
+            if name in requested_agents and name in KNOWN_AGENTS
+        ]
 
-    # The itinerary agent integrates whichever specialist results were selected.
-    if "itinerary_agent" not in selected_agents:
-        selected_agents.append("itinerary_agent")
+        # The itinerary agent integrates whichever specialist results were selected.
+        if "itinerary_agent" not in selected_agents:
+            selected_agents.append("itinerary_agent")
 
     constraints = _empty_constraints()
     parsed_constraints = parsed.get("trip_constraints", {})
@@ -288,6 +345,7 @@ User request:
         "supervisor_reasoning": reasoning,
         "messages": [AIMessage(content="Supervisor created the agent plan.")],
         "llm_calls": llm_calls,
+        **_add_usage(state, in_tok, out_tok),
     }
 
 
@@ -313,49 +371,44 @@ You are a travel flight expert.
 User Query:
 {query}
 
-Airport Information:
-{airport_data}
+Trip Constraints:
+{constraints}
 
-Airline Information:
-{airline_data}
+Airport & Live Flight Data (local airportsdata + AviationStack /v1/flights):
+{flight_api_data}
 
-Generate:
-1. Likely departure airport
-2. Likely arrival airport
-3. Airlines serving this route
+Generate concise travel guidance:
+1. Departure airport (use exact IATA/name from data above when available)
+2. Arrival airport (use exact IATA/name from data above when available)
+3. Airlines / live scheduled flights from the data above (note clearly if no exact pair row was active)
 4. Typical flight duration
-5. Estimated airfare range
-6. Peak season pricing warning
-7. Booking advice
-
-Return concise travel guidance.
+5. Estimated airfare range (clearly label as approximate estimate; live ticket prices are not provided by the API)
+6. Peak season pricing warning & booking advice
 """
 
 
-def flight_agent(state: TravelState):
-    print("\nINSIDE FLIGHT AGENT\n")
+def _run_flight_task(state: TravelState) -> dict[str, Any]:
     query = state["user_query"]
+    constraints = state.get("trip_constraints") or {}
+    origin = str(constraints.get("origin") or os.getenv("DEFAULT_ORIGIN_IATA", "DEL")).strip()
+    destination = str(constraints.get("destination") or query).strip()
 
+    in_tok = 0
+    out_tok = 0
+    calls_delta = 0
     try:
-        airports = asyncio.run(aviation_mcp_call("list_airports"))
-        airlines = asyncio.run(aviation_mcp_call("list_airlines"))
-
-        print("\nAIRPORTS:", airports)
-        print("\nAIRLINES:", airlines)
-
+        flight_api = fetch_flights_live(origin=origin, destination=destination, limit=5)
         prompt = FLIGHT_AGENT_PROMPT.format(
             query=query,
-            airport_data=str(airports)[:3000],
-            airline_data=str(airlines)[:3000],
+            constraints=constraints,
+            flight_api_data=json.dumps(flight_api, ensure_ascii=False)[:2800],
         )
-
-        response = llm.invoke(
-            [
-                SystemMessage(content="You are an expert travel flight planner."),
-                HumanMessage(content=prompt),
-            ]
+        response, in_tok, out_tok = _llm_invoke(
+            f"Today's date is {_today_str()}. You are an expert travel flight planner.",
+            prompt,
         )
-        flight_data = response.content
+        calls_delta = 1
+        flight_data = str(response.content)
     except Exception as exc:
         print(f"FLIGHT AGENT ERROR: {type(exc).__name__}: {exc}", flush=True)
         flight_data = (
@@ -365,69 +418,75 @@ def flight_agent(state: TravelState):
 
     return {
         "flight_results": flight_data,
-        "messages": [AIMessage(content="Flight recommendations generated")],
-        "llm_calls": state.get("llm_calls", 0) + 1,
+        "message": AIMessage(content="Flight recommendations generated"),
+        "llm_calls_delta": calls_delta,
+        "in_tok": in_tok,
+        "out_tok": out_tok,
+    }
+
+
+def flight_agent(state: TravelState):
+    out = _run_flight_task(state)
+    return {
+        "flight_results": out["flight_results"],
+        "messages": [out["message"]],
+        "llm_calls": state.get("llm_calls", 0) + out["llm_calls_delta"],
+        **_add_usage(state, out["in_tok"], out["out_tok"]),
     }
 
 
 # =========================
-# Hotel Agent - original behavior kept
+# Hotel Agent - Tavily MCP (0 LLM calls)
 # =========================
-def hotel_agent(state: TravelState):
-    query = (
-        f"Best hotels for "
-        f"{state['user_query']}"
-    )
-
+def _run_hotel_task(state: TravelState) -> dict[str, Any]:
+    query = f"Best hotels for {state['user_query']}"
     try:
-        hotel_results = asyncio.run(
-            tavily_mcp_search(query)
-        )
-
+        hotel_results = asyncio.run(tavily_mcp_search(query))
     except Exception as exc:
         print(
-            f"HOTEL AGENT MCP ERROR: "
-            f"{type(exc).__name__}: {exc}",
+            f"HOTEL AGENT MCP ERROR: {type(exc).__name__}: {exc}",
             flush=True,
         )
-
         hotel_results = (
             "Live hotel search is temporarily unavailable. "
             "Provide general accommodation and neighborhood "
             "guidance based on the destination and clearly "
             "label it as non-live advice."
         )
-
     return {
         "hotel_results": hotel_results,
-        "messages": [
-            AIMessage(
-                content="Hotel information processed."
-            )
-        ],
-        "llm_calls": (
-            state.get("llm_calls", 0) + 1
-        ),
+        "message": AIMessage(content="Hotel information processed."),
+        "llm_calls_delta": 0,
+        "in_tok": 0,
+        "out_tok": 0,
+    }
+
+
+def hotel_agent(state: TravelState):
+    out = _run_hotel_task(state)
+    return {
+        "hotel_results": out["hotel_results"],
+        "messages": [out["message"]],
     }
 
 
 # =========================
-# Weather Agent - original behavior kept
+# Weather Agent - Custom FastMCP server
 # =========================
-def weather_agent(state: TravelState):
-    city = extract_destination(
-        state["user_query"]
-    )
+def _run_weather_task(state: TravelState) -> dict[str, Any]:
+    constraints = state.get("trip_constraints") or {}
+    city = str(constraints.get("destination") or "").strip()
+    in_tok = 0
+    out_tok = 0
+    calls_delta = 0
+
+    if not city:
+        city, in_tok, out_tok = extract_destination_with_usage(state["user_query"])
+        calls_delta = 1
 
     try:
-        weather_data = asyncio.run(
-            weather_mcp_search(city)
-        )
-
-        forecast_data = asyncio.run(
-            forecast_mcp_search(city)
-        )
-
+        weather_data = asyncio.run(weather_mcp_search(city))
+        forecast_data = asyncio.run(forecast_mcp_search(city))
         weather_results = f"""
 Current Weather:
 {weather_data}
@@ -435,14 +494,11 @@ Current Weather:
 Forecast:
 {forecast_data}
 """
-
     except Exception as exc:
         print(
-            f"WEATHER AGENT MCP ERROR: "
-            f"{type(exc).__name__}: {exc}",
+            f"WEATHER AGENT MCP ERROR: {type(exc).__name__}: {exc}",
             flush=True,
         )
-
         weather_results = (
             f"Live weather information for {city} "
             "is temporarily unavailable. Give general "
@@ -452,11 +508,20 @@ Forecast:
 
     return {
         "weather_results": weather_results,
-        "messages": [
-            AIMessage(
-                content="Weather information processed."
-            )
-        ],
+        "message": AIMessage(content="Weather information processed."),
+        "llm_calls_delta": calls_delta,
+        "in_tok": in_tok,
+        "out_tok": out_tok,
+    }
+
+
+def weather_agent(state: TravelState):
+    out = _run_weather_task(state)
+    return {
+        "weather_results": out["weather_results"],
+        "messages": [out["message"]],
+        "llm_calls": state.get("llm_calls", 0) + out["llm_calls_delta"],
+        **_add_usage(state, out["in_tok"], out["out_tok"]),
     }
 
 
@@ -499,23 +564,20 @@ Return:
 If exact live prices are unavailable, clearly label estimates as approximate.
 """
 
-    response = llm.invoke(
-        [
-            SystemMessage(
-                content=(
-                    f"Today's date is {_today_str()}. You are a practical travel budget analyst. "
-                    "Ground cost analysis in the provided MCP tool outputs; clearly label any "
-                    "unavailable live prices as approximate estimates."
-                )
-            ),
-            HumanMessage(content=prompt),
-        ]
+    response, in_tok, out_tok = _llm_invoke(
+        (
+            f"Today's date is {_today_str()}. You are a practical travel budget analyst. "
+            "Ground cost analysis in the provided MCP tool outputs; clearly label any "
+            "unavailable live prices as approximate estimates."
+        ),
+        prompt,
     )
 
     return {
         "budget_results": response.content,
         "messages": [AIMessage(content="Budget assessment generated.")],
         "llm_calls": state.get("llm_calls", 0) + 1,
+        **_add_usage(state, in_tok, out_tok),
     }
 
 
@@ -553,16 +615,12 @@ Formatting & Grounding Rules:
 - Only include sections relevant to the requested specialists (omit empty/unrequested ones).
 """
 
-    response = llm.invoke(
-        [
-            SystemMessage(
-                content=(
-                    f"Today's date is {_today_str()}. You are an expert travel planner. "
-                    "Produce clean, compact Markdown with intact tables (no line breaks or bullets inside table cells)."
-                )
-            ),
-            HumanMessage(content=prompt),
-        ]
+    response, in_tok, out_tok = _llm_invoke(
+        (
+            f"Today's date is {_today_str()}. You are an expert travel planner. "
+            "Produce clean, compact Markdown with intact tables (no line breaks or bullets inside table cells)."
+        ),
+        prompt,
     )
 
     approval_request = (
@@ -575,6 +633,7 @@ Formatting & Grounding Rules:
         "approval_request": approval_request,
         "messages": [AIMessage(content="Draft itinerary created for human review.")],
         "llm_calls": state.get("llm_calls", 0) + 1,
+        **_add_usage(state, in_tok, out_tok),
     }
 
 
@@ -665,33 +724,81 @@ Important:
 - Incorporate the human revision feedback carefully.
 """
 
-    response = llm.invoke(
-        [
-            SystemMessage(
-                content=(
-                    f"Today's date is {_today_str()}. You are a professional AI travel booking assistant. "
-                    "Produce clean, compact Markdown with intact tables (no line breaks or bullets inside table cells)."
-                )
-            ),
-            HumanMessage(content=final_prompt),
-        ]
+    response, in_tok, out_tok = _llm_invoke(
+        (
+            f"Today's date is {_today_str()}. You are a professional AI travel booking assistant. "
+            "Produce clean, compact Markdown with intact tables (no line breaks or bullets inside table cells)."
+        ),
+        final_prompt,
     )
 
     return {
         "final_response": response.content,
         "messages": [response],
         "llm_calls": state.get("llm_calls", 0) + 1,
+        **_add_usage(state, in_tok, out_tok),
     }
 
 
 # =========================
 # Dynamic Supervisor Routing
 # =========================
+# =========================
+# Dynamic Supervisor Routing + Parallel Fan-Out / Fan-In
+# =========================
+PARALLEL_SPECIALISTS = ("flight_agent", "hotel_agent", "weather_agent")
+
+
+def parallel_specialists_node(state: TravelState):
+    """Run selected independent specialists (flight/hotel/weather) concurrently."""
+    selected = _selected_agents(state)
+    to_run = [name for name in PARALLEL_SPECIALISTS if name in selected]
+    if not to_run:
+        return {}
+
+    runners = {
+        "flight_agent": _run_flight_task,
+        "hotel_agent": _run_hotel_task,
+        "weather_agent": _run_weather_task,
+    }
+
+    if len(to_run) == 1:
+        results_by_name = {to_run[0]: runners[to_run[0]](state)}
+    else:
+        with ThreadPoolExecutor(max_workers=len(to_run)) as pool:
+            future_map = {pool.submit(runners[name], state): name for name in to_run}
+            results_by_name = {
+                name: future.result() for future, name in future_map.items()
+            }
+
+    updates: dict[str, Any] = {}
+    messages: list[AnyMessage] = []
+    calls_delta = 0
+    in_delta = 0
+    out_delta = 0
+
+    for name in to_run:
+        out = results_by_name[name]
+        if name == "flight_agent":
+            updates["flight_results"] = out["flight_results"]
+        elif name == "hotel_agent":
+            updates["hotel_results"] = out["hotel_results"]
+        elif name == "weather_agent":
+            updates["weather_results"] = out["weather_results"]
+        messages.append(out["message"])
+        calls_delta += out["llm_calls_delta"]
+        in_delta += out["in_tok"]
+        out_delta += out["out_tok"]
+
+    updates["messages"] = messages
+    updates["llm_calls"] = state.get("llm_calls", 0) + calls_delta
+    updates.update(_add_usage(state, in_delta, out_delta))
+    return updates
+
+
 ROUTE_MAP = {
     "guardrail_blocked": "guardrail_blocked",
-    "flight_agent": "flight_agent",
-    "hotel_agent": "hotel_agent",
-    "weather_agent": "weather_agent",
+    "parallel_specialists": "parallel_specialists",
     "budget_agent": "budget_agent",
     "itinerary_agent": "itinerary_agent",
 }
@@ -707,7 +814,16 @@ def route_from_supervisor(state: TravelState) -> str:
         return "guardrail_blocked"
 
     selected = _selected_agents(state)
-    return selected[0] if selected else "itinerary_agent"
+    if any(name in selected for name in PARALLEL_SPECIALISTS):
+        return "parallel_specialists"
+    if "budget_agent" in selected:
+        return "budget_agent"
+    return "itinerary_agent"
+
+
+def route_after_parallel(state: TravelState) -> str:
+    selected = _selected_agents(state)
+    return "budget_agent" if "budget_agent" in selected else "itinerary_agent"
 
 
 def route_after_agent(current_agent: str):
@@ -731,9 +847,7 @@ graph = StateGraph(TravelState)
 
 graph.add_node("supervisor", supervisor_agent)
 graph.add_node("guardrail_blocked", guardrail_blocked_agent)
-graph.add_node("flight_agent", flight_agent)
-graph.add_node("hotel_agent", hotel_agent)
-graph.add_node("weather_agent", weather_agent)
+graph.add_node("parallel_specialists", parallel_specialists_node)
 graph.add_node("budget_agent", budget_agent)
 graph.add_node("itinerary_agent", itinerary_agent)
 graph.add_node("human_approval", human_approval_agent)
@@ -741,18 +855,15 @@ graph.add_node("final_agent", final_agent)
 
 graph.add_edge(START, "supervisor")
 graph.add_conditional_edges("supervisor", route_from_supervisor, ROUTE_MAP)
-
 graph.add_conditional_edges(
-    "flight_agent", route_after_agent("flight_agent"), ROUTE_MAP
+    "parallel_specialists",
+    route_after_parallel,
+    {"budget_agent": "budget_agent", "itinerary_agent": "itinerary_agent"},
 )
 graph.add_conditional_edges(
-    "hotel_agent", route_after_agent("hotel_agent"), ROUTE_MAP
-)
-graph.add_conditional_edges(
-    "weather_agent", route_after_agent("weather_agent"), ROUTE_MAP
-)
-graph.add_conditional_edges(
-    "budget_agent", route_after_agent("budget_agent"), ROUTE_MAP
+    "budget_agent",
+    route_after_agent("budget_agent"),
+    {"itinerary_agent": "itinerary_agent"},
 )
 
 graph.add_edge("itinerary_agent", "human_approval")
@@ -841,15 +952,25 @@ def _serialize_result(
         "approved": result.get("approved"),
         "human_feedback": result.get("human_feedback", ""),
         "llm_calls": result.get("llm_calls", 0),
+        "input_tokens": result.get("input_tokens", 0),
+        "output_tokens": result.get("output_tokens", 0),
+        "total_tokens": result.get("total_tokens", 0),
+        "estimated_cost_usd": result.get("estimated_cost_usd", 0.0),
+        "latency_s": round(float(result.get("latency_s", 0.0)), 2),
     }
 
 
-def run_travel_agent(user_input: str, thread_id: str | None = None):
+def run_travel_agent(
+    user_input: str,
+    thread_id: str | None = None,
+    force_all_agents: bool = False,
+):
     """Start a new travel-planning run and pause at human approval."""
     if not thread_id:
         thread_id = f"user_{uuid.uuid4().hex}"
 
     config = {"configurable": {"thread_id": thread_id}}
+    t0 = time.perf_counter()
 
     result = travel_graph.invoke(
         {
@@ -870,10 +991,16 @@ def run_travel_agent(user_input: str, thread_id: str | None = None):
             "human_feedback": "",
             "final_response": "",
             "llm_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "latency_s": 0.0,
+            "force_all_agents": force_all_agents,
         },
         config=config,
     )
-
+    result["latency_s"] = time.perf_counter() - t0
     return _serialize_result(result, thread_id)
 
 
@@ -887,6 +1014,7 @@ def resume_travel_agent(
         raise ValueError("thread_id is required to resume a travel plan.")
 
     config = {"configurable": {"thread_id": thread_id}}
+    t0 = time.perf_counter()
     result = travel_graph.invoke(
         Command(
             resume={
@@ -896,5 +1024,5 @@ def resume_travel_agent(
         ),
         config=config,
     )
-
+    result["latency_s"] = time.perf_counter() - t0
     return _serialize_result(result, thread_id)
